@@ -208,6 +208,34 @@ def wrap_text(draw, text: str, font, max_width: int) -> list[str]:
     return lines
 
 
+def fit_body_layout(
+    draw,
+    text: str,
+    box_w: int,
+    box_h: int,
+    max_size: int,
+    min_size: int,
+):
+    """Подбирает размер шрифта и переносы так, чтобы текст целиком помещался в область."""
+    for size in range(max_size, min_size - 1, -2):
+        font = load_font(size)
+        lines = wrap_text(draw, text, font, box_w)
+        line_h = int(size * 1.38)
+        total_h = len(lines) * line_h
+        if total_h <= box_h:
+            return font, lines, line_h, total_h
+
+    font = load_font(min_size)
+    line_h = int(min_size * 1.32)
+    max_lines = max(1, box_h // line_h)
+    lines = wrap_text(draw, text, font, box_w)[:max_lines]
+    if lines and len(lines) == max_lines:
+        if len(lines[-1]) > 3:
+            lines[-1] = lines[-1][:-1].rstrip() + "…"
+    total_h = len(lines) * line_h
+    return font, lines, line_h, total_h
+
+
 def render_letter_card(
     comment: str,
     sender_label: str,
@@ -227,6 +255,7 @@ def render_letter_card(
     ink = (30, 42, 58)
     muted = (75, 90, 110)
 
+    # Сумма в правом верхнем углу
     amount_text = f"+ {amount_ton:.2f} TON"
     amount_font = fit_font(draw, amount_text, int(w * 0.22), int(h * 0.052))
     ab = draw.textbbox((0, 0), amount_text, font=amount_font)
@@ -238,29 +267,52 @@ def render_letter_card(
         fill=ink,
     )
 
-    body_font = load_font(int(h * 0.043))
-    lines = wrap_text(draw, comment[:650], body_font, int(w * 0.76))[:9]
-    line_h = int(h * 0.062)
-    start_y = int(h * 0.36)
-    left_x = int(w * 0.11)
-    for i, line in enumerate(lines):
-        draw.text((left_x, start_y + i * line_h), line, font=body_font, fill=ink)
+    # Рабочая область для тела письма
+    box_left = int(w * 0.11)
+    box_right = int(w * 0.89)
+    box_top = int(h * 0.34)
+    box_bottom = int(h * 0.80)
+    box_w = box_right - box_left
+    box_h = box_bottom - box_top
 
+    text_clean = comment[:900].strip()
+    max_font = int(h * 0.082) if len(text_clean) <= 40 else int(h * 0.058)
+    min_font = int(h * 0.026)
+
+    body_font, lines, line_h, total_h = fit_body_layout(
+        draw, text_clean, box_w, box_h, max_size=max_font, min_size=min_font
+    )
+
+    # Центрируем блок по вертикали внутри рабочей области
+    start_y = box_top + (box_h - total_h) // 2
+    center_x = w // 2
+    align_center = len(lines) <= 4
+
+    for i, line in enumerate(lines):
+        y = start_y + i * line_h
+        if align_center:
+            lb = draw.textbbox((0, 0), line, font=body_font)
+            lw = lb[2] - lb[0]
+            draw.text((int(center_x - lw / 2), y), line, font=body_font, fill=ink)
+        else:
+            draw.text((box_left, y), line, font=body_font, fill=ink)
+
+    # Нижняя строка метаданных
     meta_y = int(h * 0.872)
     date_str = dt.datetime.fromtimestamp(utime or 0).strftime("%d.%m.%Y %H:%M")
     hash_txt = short_addr(tx_hash)
 
     sender_font = fit_font(draw, sender_label, int(w * 0.22), int(h * 0.030))
-    date_font = fit_font(draw, date_str, int(w * 0.19), int(h * 0.026))
+    date_font = fit_font(draw, date_str, int(w * 0.18), int(h * 0.025))
     hash_font = fit_font(draw, hash_txt, int(w * 0.18), int(h * 0.030))
 
-    def draw_centered(txt: str, center_x: float, font):
+    def draw_centered(txt: str, cx: float, font):
         b = draw.textbbox((0, 0), txt, font=font)
         tw = b[2] - b[0]
-        draw.text((int(center_x - tw / 2), meta_y), txt, font=font, fill=muted)
+        draw.text((int(cx - tw / 2), meta_y), txt, font=font, fill=muted)
 
     draw_centered(sender_label, w * 0.21, sender_font)
-    draw_centered(date_str, w * 0.535, date_font)
+    draw_centered(date_str, w * 0.525, date_font)
     draw_centered(hash_txt, w * 0.85, hash_font)
 
     buf = io.BytesIO()
