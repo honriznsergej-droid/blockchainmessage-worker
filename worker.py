@@ -4,6 +4,8 @@ import html
 import io
 import os
 import sqlite3
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import aiohttp
@@ -23,19 +25,43 @@ CHANNEL_ID = os.environ.get("CHANNEL_ID", "@blockchainmessage").strip()
 TONCENTER_API_KEY = os.environ.get("TONCENTER_API_KEY", "").strip()
 
 MIN_TON = float(os.environ.get("MIN_TON", "0.05"))
-POLL_INTERVAL = int(os.environ.get("POLL_INTERVAL", "10"))
+POLL_INTERVAL = int(os.environ.get("POLL_INTERVAL", "60"))
 SYNC_ONLY = os.environ.get("SYNC_ONLY", "0") == "1"
-DB_PATH = os.environ.get("DB_PATH", "letters.db").strip()
+RUN_ONCE = os.environ.get("RUN_ONCE", "0") == "1"
+MAX_AGE_HOURS = int(os.environ.get("MAX_AGE_HOURS", "24"))
+DB_PATH = os.environ.get("DB_PATH", "/tmp/letters.db").strip()
+WEB_PORT = int(os.environ.get("PORT", "10000"))
 
 BASE_DIR = Path(__file__).resolve().parent
 ASSETS_DIR = BASE_DIR / "assets"
 FONT_PATH = ASSETS_DIR / "font.ttf"
 
 TONCENTER_URL = "https://toncenter.com/api/v2/getTransactions"
+SEEN_TXS: set[str] = set()
+
+
+class HealthHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.end_headers()
+        self.wfile.write(b"OK")
+
+    def log_message(self, format, *args):
+        return
+
+
+def start_health_server() -> None:
+    server = ThreadingHTTPServer(("0.0.0.0", WEB_PORT), HealthHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
 
 
 def init_db(path: str = DB_PATH) -> sqlite3.Connection:
-    conn = sqlite3.connect(path)
+    db_file = Path(path)
+    if db_file.parent and str(db_file.parent) not in ("", "."):
+        db_file.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(db_file))
     conn.execute(
         "CREATE TABLE IF NOT EXISTS processed_txs ("
         "tx_hash TEXT PRIMARY KEY, "
@@ -76,16 +102,25 @@ def load_font(size: int):
     return ImageFont.load_default()
 
 
+def fit_font(draw, text: str, max_width: int, start_size: int, min_size: int = 14):
+    size = start_size
+    while size > min_size:
+        font = load_font(size)
+        bbox = draw.textbbox((0, 0), text, font=font)
+        if (bbox[2] - bbox[0]) <= max_width:
+            return font
+        size -= 1
+    return load_font(min_size)
+
+
 def wrap_text(draw, text: str, font, max_width: int) -> list[str]:
     paragraphs = text.splitlines() or [text]
     lines: list[str] = []
-
     for para in paragraphs:
         words = para.split()
         if not words:
             lines.append("")
             continue
-
         current = words[0]
         for word in words[1:]:
             test = f"{current} {word}"
@@ -96,20 +131,14 @@ def wrap_text(draw, text: str, font, max_width: int) -> list[str]:
                 lines.append(current)
                 current = word
         lines.append(current)
-
     return lines
 
 
 def render_letter_card(
-    comment: str,
-    sender: str,
-    amount_ton: float,
-    tx_hash: str,
-    utime: int,
+    comment: str, sender: str, amount_ton: float, tx_hash: str, utime: int
 ) -> bytes | None:
     if not PIL_AVAILABLE:
         return None
-
     template_path = pick_template(amount_ton)
     if not template_path.exists():
         return None
@@ -117,40 +146,49 @@ def render_letter_card(
     img = Image.open(template_path).convert("RGB")
     w, h = img.size
     draw = ImageDraw.Draw(img)
-
     ink = (30, 42, 58)
     muted = (75, 90, 110)
 
-    # Сумма в рамке марки в правом верхнем углу (подгоняется под шаблон)
+    # Сумма в правом верхнем углу
     amount_text = f"+ {amount_ton:.2f} TON"
-    amount_font = load_font(int(h * 0.052))
+    amount_font = fit_font(draw, amount_text, int(w * 0.22), int(h * 0.052))
     ab = draw.textbbox((0, 0), amount_text, font=amount_font)
     aw, ah = ab[2] - ab[0], ab[3] - ab[1]
-    ax = int(w * 0.855 - aw / 2)
-    ay = int(h * 0.215 - ah / 2)
-    draw.text((ax, ay), amount_text, font=amount_font, fill=ink)
+    draw.text(
+        (int(w * 0.855 - aw / 2), int(h * 0.215 - ah / 2)),
+        amount_text,
+        font=amount_font,
+        fill=ink,
+    )
 
-    # Тело письма по центру
-    body_text = comment[:650]
-    body_font = load_font(int(h * 0.044))
-    max_text_w = int(w * 0.78)
-    lines = wrap_text(draw, body_text, body_font, max_text_w)[:10]
-
+    # Тело письма ниже штампа
+    body_font = load_font(int(h * 0.043))
+    lines = wrap_text(draw, comment[:650], body_font, int(w * 0.76))[:9]
     line_h = int(h * 0.062)
-    start_y = int(h * 0.34)
+    start_y = int(h * 0.36)
     left_x = int(w * 0.11)
-
     for i, line in enumerate(lines):
         draw.text((left_x, start_y + i * line_h), line, font=body_font, fill=ink)
 
-    # Нижняя строка метаданных
-    meta_font = load_font(int(h * 0.032))
-    meta_y = int(h * 0.875)
+    # Нижняя строка: ОТ / ДАТА / ТХ / ХЭШ
+    meta_y = int(h * 0.872)
     date_str = dt.datetime.fromtimestamp(utime or 0).strftime("%d.%m.%Y %H:%M")
 
-    draw.text((int(w * 0.14), meta_y), short_addr(sender), font=meta_font, fill=muted)
-    draw.text((int(w * 0.49), meta_y), date_str, font=meta_font, fill=muted)
-    draw.text((int(w * 0.77), meta_y), short_addr(tx_hash), font=meta_font, fill=muted)
+    sender_txt = short_addr(sender)
+    hash_txt = short_addr(tx_hash)
+
+    sender_font = fit_font(draw, sender_txt, int(w * 0.20), int(h * 0.030))
+    date_font = fit_font(draw, date_str, int(w * 0.22), int(h * 0.028))
+    hash_font = fit_font(draw, hash_txt, int(w * 0.18), int(h * 0.030))
+
+    def draw_centered(txt: str, center_x: float, font):
+        b = draw.textbbox((0, 0), txt, font=font)
+        tw = b[2] - b[0]
+        draw.text((int(center_x - tw / 2), meta_y), txt, font=font, fill=muted)
+
+    draw_centered(sender_txt, w * 0.21, sender_font)
+    draw_centered(date_str, w * 0.54, date_font)
+    draw_centered(hash_txt, w * 0.85, hash_font)
 
     buf = io.BytesIO()
     img.save(buf, format="PNG", optimize=True)
@@ -178,16 +216,14 @@ async def send_photo_post(
     form.add_field("caption", caption)
     form.add_field("parse_mode", "HTML")
     form.add_field(
-        "photo",
-        image_bytes,
-        filename="letter.png",
-        content_type="image/png",
+        "photo", image_bytes, filename="letter.png", content_type="image/png"
     )
     async with session.post(url, data=form) as resp:
         resp.raise_for_status()
 
 
 async def run_worker() -> None:
+    start_health_server()
     conn = init_db()
     headers = {"X-API-Key": TONCENTER_API_KEY} if TONCENTER_API_KEY else {}
 
@@ -207,15 +243,12 @@ async def run_worker() -> None:
                     raise RuntimeError(f"Toncenter response not ok: {data}")
 
                 txs = data.get("result") or []
+                now_ts = int(dt.datetime.now(dt.timezone.utc).timestamp())
+
                 for tx in reversed(txs):
                     tx_id = tx.get("transaction_id") or {}
                     tx_hash = tx_id.get("hash")
                     if not tx_hash:
-                        continue
-
-                    if conn.execute(
-                        "SELECT 1 FROM processed_txs WHERE tx_hash = ?", (tx_hash,)
-                    ).fetchone():
                         continue
 
                     in_msg = tx.get("in_msg") or {}
@@ -224,43 +257,56 @@ async def run_worker() -> None:
                     utime = int(tx.get("utime") or 0)
                     comment = extract_comment(tx)
 
+                    tx_key = f"{tx_hash}:{utime}"
+
+                    if tx_key in SEEN_TXS:
+                        continue
+
+                    if conn.execute(
+                        "SELECT 1 FROM processed_txs WHERE tx_hash = ?", (tx_key,)
+                    ).fetchone():
+                        SEEN_TXS.add(tx_key)
+                        continue
+
                     conn.execute(
                         "INSERT OR IGNORE INTO processed_txs (tx_hash) VALUES (?)",
-                        (tx_hash,),
+                        (tx_key,),
                     )
                     conn.commit()
+                    SEEN_TXS.add(tx_key)
 
                     if SYNC_ONLY:
+                        continue
+
+                    if utime and (now_ts - utime) > MAX_AGE_HOURS * 3600:
                         continue
 
                     if amount_ton < MIN_TON or not comment:
                         continue
 
                     clipped = comment[:1500]
+                    tx_url = f"https://tonviewer.com/transaction/{tx_hash}"
                     caption = (
-                        f"<b>Новое письмо в блокчейне</b>\n"
+                        f"✉️ <b>Письмо в блокчейне</b> · <b>{amount_ton:.2f} TON</b>\n"
                         f"От: <code>{html.escape(short_addr(sender))}</code> · "
-                        f"<b>{amount_ton:.4f} TON</b>\n"
-                        f"TX: <code>{html.escape(tx_hash[:16])}...</code>"
+                        f"<a href=\"{tx_url}\">Проверить в Tonviewer</a>"
                     )
 
                     card = render_letter_card(clipped, sender, amount_ton, tx_hash, utime)
                     if card:
                         await send_photo_post(session, card, caption)
                     else:
-                        text_post = (
-                            f"{caption}\n\n"
-                            f"{html.escape(clipped)}"
+                        await send_text_post(
+                            session,
+                            f"{caption}\n\n{html.escape(clipped)}",
                         )
-                        await send_text_post(session, text_post)
-
                     await asyncio.sleep(0.4)
 
             except Exception as exc:
                 print(f"[worker] error: {exc}")
 
-            if SYNC_ONLY:
-                print("[worker] sync complete, exiting.")
+            if SYNC_ONLY or RUN_ONCE:
+                print("[worker] run complete, exiting.")
                 break
 
             await asyncio.sleep(POLL_INTERVAL)
