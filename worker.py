@@ -32,8 +32,8 @@ MIN_TON = float(os.environ.get("MIN_TON", "0.05"))
 POLL_INTERVAL = int(os.environ.get("POLL_INTERVAL", "60"))
 SYNC_ONLY = os.environ.get("SYNC_ONLY", "0") == "1"
 RUN_ONCE = os.environ.get("RUN_ONCE", "0") == "1"
-# 0 = без ограничения по возрасту транзакции (публиковать все новые, которых нет в БД)
-MAX_AGE_HOURS = int(os.environ.get("MAX_AGE_HOURS", "0"))
+# Окно свежести в часах (0 = без ограничения)
+MAX_AGE_HOURS = int(os.environ.get("MAX_AGE_HOURS", "1"))
 DB_PATH = os.environ.get("DB_PATH", "/tmp/letters.db").strip()
 WEB_PORT = int(os.environ.get("PORT", "10000"))
 QUIET_FIRST_BOOT = os.environ.get("QUIET_FIRST_BOOT", "0") == "1"
