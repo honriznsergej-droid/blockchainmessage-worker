@@ -1,412 +1,528 @@
 import asyncio
-import hashlib
-import json
+import base64
+import datetime as dt
+import html
+import io
 import os
 import sqlite3
-import time
-from datetime import datetime, timezone, timedelta
-from io import BytesIO
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Optional
+from urllib.parse import quote
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import aiohttp
-from aiohttp import web
-from PIL import Image, ImageDraw, ImageFont
+from dotenv import load_dotenv
+
+try:
+    from PIL import Image, ImageDraw, ImageFont
+    PIL_AVAILABLE = True
+except ImportError:
+    PIL_AVAILABLE = False
+
+load_dotenv()
+
+BOT_TOKEN = os.environ["BOT_TOKEN"].strip()
+TARGET_WALLET = os.environ["TARGET_WALLET"].strip()
+CHANNEL_ID = os.environ.get("CHANNEL_ID", "@blockchainmessage").strip()
+TONCENTER_API_KEY = os.environ.get("TONCENTER_API_KEY", "").strip()
+TONAPI_KEY = os.environ.get("TONAPI_KEY", "").strip()
+
+MIN_TON = float(os.environ.get("MIN_TON", "0.05"))
+POLL_INTERVAL = int(os.environ.get("POLL_INTERVAL", "60"))
+SYNC_ONLY = os.environ.get("SYNC_ONLY", "0") == "1"
+RUN_ONCE = os.environ.get("RUN_ONCE", "0") == "1"
+# Окно свежести в часах (0 = без ограничения)
+MAX_AGE_HOURS = int(os.environ.get("MAX_AGE_HOURS", "1"))
+DB_PATH = os.environ.get("DB_PATH", "/tmp/letters.db").strip()
+WEB_PORT = int(os.environ.get("PORT", "10000"))
+QUIET_FIRST_BOOT = os.environ.get("QUIET_FIRST_BOOT", "0") == "1"
+TZ_NAME = os.environ.get("TZ_NAME", "Europe/Moscow").strip()
+
+
+def load_timezone(tz_name: str) -> dt.tzinfo:
+    try:
+        return ZoneInfo(tz_name or "Europe/Moscow")
+    except ZoneInfoNotFoundError:
+        return dt.timezone(dt.timedelta(hours=3))
+
+
+DISPLAY_TZ = load_timezone(TZ_NAME)
 
 BASE_DIR = Path(__file__).resolve().parent
 ASSETS_DIR = BASE_DIR / "assets"
-DB_PATH = Path(os.getenv("DB_PATH", str(BASE_DIR / "worker.db")))
+FONT_PATH = ASSETS_DIR / "font.ttf"
 
-BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
-CHANNEL_ID = os.getenv("CHANNEL_ID", "@blockchainmessage").strip()
-TARGET_WALLET = os.getenv("TARGET_WALLET", "").strip()
-TONCENTER_API_KEY = os.getenv("TONCENTER_API_KEY", "").strip()
-TONAPI_KEY = os.getenv("TONAPI_KEY", "").strip()
-WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "").strip()
+TONCENTER_URL = "https://toncenter.com/api/v2/getTransactions"
+TONAPI_ACCOUNT_URL = "https://tonapi.io/v2/accounts"
 
-MIN_TON = float(os.getenv("MIN_TON", "0.05"))
-MAX_AGE_SECONDS = int(os.getenv("MAX_AGE_SECONDS", "3600"))
-POLL_INTERVAL_SECONDS = int(os.getenv("POLL_INTERVAL_SECONDS", "45"))
-PORT = int(os.getenv("PORT", "10000"))
-
-MSK_TZ = timezone(timedelta(hours=3))
-
-DARK_INK = (243, 229, 171)
-DARK_MUTED = (195, 185, 155)
-LIGHT_INK = (30, 42, 58)
-LIGHT_MUTED = (75, 90, 110)
-
-FONT_CANDIDATES = [
-    BASE_DIR / "assets" / "DejaVuSans.ttf",
-    Path("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"),
-    Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
-]
+SEEN_TXS: set[str] = set()
+USERNAME_CACHE: dict[str, str | None] = {}
+WAKE_EVENT = threading.Event()
 
 
-def init_db() -> None:
-    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    with sqlite3.connect(DB_PATH) as conn:
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS processed_tx (
-                tx_key TEXT PRIMARY KEY,
-                created_at INTEGER NOT NULL
-            )
-            """
-        )
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS address_labels (
-                address TEXT PRIMARY KEY,
-                label TEXT NOT NULL,
-                updated_at INTEGER NOT NULL
-            )
-            """
-        )
-        conn.commit()
+class HealthHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.end_headers()
+        self.wfile.write(b"OK")
+
+    def do_POST(self):
+        content_length = int(self.headers.get("Content-Length", "0") or 0)
+        if content_length > 0:
+            self.rfile.read(content_length)
+
+        WAKE_EVENT.set()
+
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.end_headers()
+        self.wfile.write(b'{"ok": true}')
+
+    def log_message(self, format, *args):
+        return
 
 
-def is_tx_processed(tx_key: str) -> bool:
-    with sqlite3.connect(DB_PATH) as conn:
-        row = conn.execute(
-            "SELECT 1 FROM processed_tx WHERE tx_key = ?",
-            (tx_key,),
-        ).fetchone()
-        return row is not None
+def start_health_server() -> None:
+    server = ThreadingHTTPServer(("0.0.0.0", WEB_PORT), HealthHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
 
 
-def mark_tx_processed(tx_key: str) -> None:
-    with sqlite3.connect(DB_PATH) as conn:
-        conn.execute(
-            "INSERT OR IGNORE INTO processed_tx (tx_key, created_at) VALUES (?, ?)",
-            (tx_key, int(time.time())),
-        )
-        conn.commit()
+def init_db(path: str = DB_PATH) -> sqlite3.Connection:
+    db_file = Path(path)
+    if db_file.parent and str(db_file.parent) not in ("", "."):
+        db_file.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(db_file))
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS processed_txs ("
+        "tx_hash TEXT PRIMARY KEY, "
+        "created_at DATETIME DEFAULT CURRENT_TIMESTAMP)"
+    )
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS address_labels ("
+        "address TEXT PRIMARY KEY, "
+        "label TEXT, "
+        "updated_at DATETIME DEFAULT CURRENT_TIMESTAMP)"
+    )
+    conn.commit()
+    return conn
+
+
+def extract_comment(tx: dict) -> str:
+    in_msg = tx.get("in_msg") or {}
+    msg_data = in_msg.get("msg_data") or {}
+    if msg_data.get("@type") == "msg.dataText":
+        return (in_msg.get("message") or "").strip()
+    return ""
 
 
 def short_addr(addr: str) -> str:
-    if not addr or len(addr) <= 12:
+    addr = (addr or "").strip()
+    if len(addr) <= 12:
         return addr or "unknown"
-    return f"{addr[:6]}...{addr[-4:]}"
+    return f"{addr[:5]}...{addr[-4:]}"
 
 
-def pick_template(amount_ton: float) -> tuple[Path, tuple[int, int, int], tuple[int, int, int]]:
+def to_tonviewer_tx_url(tx_hash: str) -> str:
+    raw = (tx_hash or "").strip()
+    if not raw:
+        return f"https://tonviewer.com/{TARGET_WALLET}"
+    try:
+        padded = raw + "=" * (-len(raw) % 4)
+        decoded = base64.b64decode(padded, altchars=b"-_")
+        if len(decoded) == 32:
+            return f"https://tonviewer.com/transaction/{decoded.hex()}"
+    except Exception:
+        pass
+    if len(raw) == 64 and all(c in "0123456789abcdefABCDEF" for c in raw):
+        return f"https://tonviewer.com/transaction/{raw.lower()}"
+    return f"https://tonviewer.com/transaction/{quote(raw, safe='')}"
+
+
+async def resolve_sender_label(
+    session: aiohttp.ClientSession, conn: sqlite3.Connection, sender: str
+) -> tuple[str, str | None]:
+    addr = (sender or "").strip()
+    if not addr or addr == "unknown":
+        return "unknown", None
+
+    if addr in USERNAME_CACHE:
+        cached = USERNAME_CACHE[addr]
+        return (f"@{cached}", cached) if cached else (short_addr(addr), None)
+
+    row = conn.execute(
+        "SELECT label FROM address_labels WHERE address = ?", (addr,)
+    ).fetchone()
+    if row is not None:
+        cached = (row[0] or "").strip() or None
+        USERNAME_CACHE[addr] = cached
+        return (f"@{cached}", cached) if cached else (short_addr(addr), None)
+
+    domain: str | None = None
+    try:
+        headers = {"Authorization": f"Bearer {TONAPI_KEY}"} if TONAPI_KEY else {}
+        url = f"{TONAPI_ACCOUNT_URL}/{quote(addr, safe='')}"
+        async with session.get(
+            url, headers=headers, timeout=aiohttp.ClientTimeout(total=8)
+        ) as resp:
+            if resp.status == 200:
+                data = await resp.json()
+                raw_name = (data.get("name") or "").strip()
+                if raw_name:
+                    domain = raw_name.lstrip("@")
+    except Exception as exc:
+        print(f"[worker] dns resolve warning for {short_addr(addr)}: {exc}")
+
+    USERNAME_CACHE[addr] = domain
+    conn.execute(
+        "INSERT OR REPLACE INTO address_labels (address, label, updated_at) "
+        "VALUES (?, ?, CURRENT_TIMESTAMP)",
+        (addr, domain or ""),
+    )
+    conn.commit()
+
+    return (f"@{domain}", domain) if domain else (short_addr(addr), None)
+
+
+def pick_template(
+    amount_ton: float,
+) -> tuple[Path, tuple[int, int, int], tuple[int, int, int]]:
+    light_ink = (30, 42, 58)
+    light_muted = (75, 90, 110)
+    dark_ink = (243, 229, 171)
+    dark_muted = (195, 185, 155)
+
     if amount_ton >= 100.0:
-        return ASSETS_DIR / "bg_obsidian.png", DARK_INK, DARK_MUTED
+        return ASSETS_DIR / "bg_obsidian.png", dark_ink, dark_muted
     if amount_ton >= 50.0:
-        return ASSETS_DIR / "bg_sapphire.png", DARK_INK, DARK_MUTED
+        return ASSETS_DIR / "bg_sapphire.png", dark_ink, dark_muted
     if amount_ton >= 10.0:
-        return ASSETS_DIR / "bg_emerald.png", DARK_INK, DARK_MUTED
-    if amount_ton >= 5.0:
-        return ASSETS_DIR / "bg_gold.png", LIGHT_INK, LIGHT_MUTED
-    if amount_ton >= 0.5:
-        return ASSETS_DIR / "bg_premium.png", LIGHT_INK, LIGHT_MUTED
-    return ASSETS_DIR / "bg_standard.png", LIGHT_INK, LIGHT_MUTED
+        return ASSETS_DIR / "bg_emerald.png", dark_ink, dark_muted
+    if amount_ton < 0.5:
+        return ASSETS_DIR / "bg_standard.png", light_ink, light_muted
+    if amount_ton < 5.0:
+        return ASSETS_DIR / "bg_premium.png", light_ink, light_muted
+    return ASSETS_DIR / "bg_gold.png", light_ink, light_muted
 
 
-def load_font(size: int) -> ImageFont.ImageFont:
-    for path in FONT_CANDIDATES:
-        if path.exists():
-            return ImageFont.truetype(str(path), size=size)
+def load_font(size: int):
+    if FONT_PATH.exists():
+        return ImageFont.truetype(str(FONT_PATH), size=size)
     return ImageFont.load_default()
 
 
-async def resolve_sender_label(session: aiohttp.ClientSession, address: str) -> str:
-    if not address:
-        return "anonymous"
-
-    now = int(time.time())
-    with sqlite3.connect(DB_PATH) as conn:
-        row = conn.execute(
-            "SELECT label, updated_at FROM address_labels WHERE address = ?",
-            (address,),
-        ).fetchone()
-        if row:
-            cached_label, updated_at = row
-            # Не держим пустые/ошибочные ответы кэшем дольше 5 минут
-            if cached_label or (now - updated_at < 300):
-                return cached_label or short_addr(address)
-
-    headers = {"Accept": "application/json"}
-    if TONAPI_KEY:
-        headers["Authorization"] = f"Bearer {TONAPI_KEY}"
-
-    label = ""
-    try:
-        url = f"https://tonapi.io/v2/accounts/{address}"
-        async with session.get(url, headers=headers, timeout=aiohttp.ClientTimeout(total=8)) as resp:
-            if resp.status == 200:
-                data = await resp.json()
-                name = (data.get("name") or "").strip()
-                if name:
-                    label = name
-            else:
-                print(f"[worker] dns resolve warning: status={resp.status} addr={address}")
-    except Exception as exc:
-        print(f"[worker] dns resolve warning: addr={address} err={exc}")
-
-    with sqlite3.connect(DB_PATH) as conn:
-        conn.execute(
-            """
-            INSERT INTO address_labels (address, label, updated_at)
-            VALUES (?, ?, ?)
-            ON CONFLICT(address) DO UPDATE SET
-                label = excluded.label,
-                updated_at = excluded.updated_at
-            """,
-            (address, label, now),
-        )
-        conn.commit()
-
-    return label or short_addr(address)
+def fit_font(draw, text: str, max_width: int, start_size: int, min_size: int = 14):
+    size = start_size
+    while size > min_size:
+        font = load_font(size)
+        bbox = draw.textbbox((0, 0), text, font=font)
+        if (bbox[2] - bbox[0]) <= max_width:
+            return font
+        size -= 1
+    return load_font(min_size)
 
 
-def wrap_text(draw: ImageDraw.ImageDraw, text: str, font: ImageFont.ImageFont, max_width: int) -> list[str]:
-    words = text.split()
-    if not words:
-        return [""]
+def wrap_text(draw, text: str, font, max_width: int) -> list[str]:
+    paragraphs = text.splitlines() or [text]
     lines: list[str] = []
-    current = words[0]
-    for word in words[1:]:
-        candidate = f"{current} {word}"
-        bbox = draw.textbbox((0, 0), candidate, font=font)
-        if bbox[2] - bbox[0] <= max_width:
-            current = candidate
-        else:
-            lines.append(current)
-            current = word
-    lines.append(current)
+    for para in paragraphs:
+        words = para.split()
+        if not words:
+            lines.append("")
+            continue
+        current = words[0]
+        for word in words[1:]:
+            test = f"{current} {word}"
+            bbox = draw.textbbox((0, 0), test, font=font)
+            if (bbox[2] - bbox[0]) <= max_width:
+                current = test
+            else:
+                lines.append(current)
+                current = word
+        lines.append(current)
     return lines
 
 
+def fit_body_layout(
+    draw,
+    text: str,
+    box_w: int,
+    box_h: int,
+    max_size: int,
+    min_size: int,
+):
+    for size in range(max_size, min_size - 1, -2):
+        font = load_font(size)
+        lines = wrap_text(draw, text, font, box_w)
+        line_h = int(size * 1.38)
+        total_h = len(lines) * line_h
+        if total_h <= box_h:
+            return font, lines, line_h, total_h
+
+    font = load_font(min_size)
+    line_h = int(min_size * 1.32)
+    max_lines = max(1, box_h // line_h)
+    lines = wrap_text(draw, text, font, box_w)[:max_lines]
+    if lines and len(lines) == max_lines:
+        if len(lines[-1]) > 3:
+            lines[-1] = lines[-1][:-1].rstrip() + "…"
+    total_h = len(lines) * line_h
+    return font, lines, line_h, total_h
+
+
 def render_letter_card(
-    amount_ton: float,
-    message: str,
+    comment: str,
     sender_label: str,
+    amount_ton: float,
     tx_hash: str,
-    timestamp_sec: int,
-) -> bytes:
+    utime: int,
+) -> bytes | None:
+    if not PIL_AVAILABLE:
+        return None
     template_path, ink, muted = pick_template(amount_ton)
     if not template_path.exists():
-        template_path = ASSETS_DIR / "bg_standard.png"
+        return None
 
     img = Image.open(template_path).convert("RGB")
     w, h = img.size
     draw = ImageDraw.Draw(img)
 
-    font_amount = load_font(max(36, int(h * 0.065)))
-    font_body = load_font(max(28, int(h * 0.044)))
-    font_meta = load_font(max(22, int(h * 0.032)))
-
     amount_text = f"+ {amount_ton:.2f} TON"
-    amt_box = draw.textbbox((0, 0), amount_text, font=font_amount)
-    amt_w = amt_box[2] - amt_box[0]
-    draw.text((w - int(w * 0.07) - amt_w, int(h * 0.16)), amount_text, font=font_amount, fill=ink)
-
-    body_max_w = int(w * 0.78)
-    lines = wrap_text(draw, message.strip(), font_body, body_max_w)[:6]
-    line_h = int(h * 0.062)
-    start_y = int(h * 0.36)
-    for idx, line in enumerate(lines):
-        bbox = draw.textbbox((0, 0), line, font=font_body)
-        lw = bbox[2] - bbox[0]
-        draw.text(((w - lw) // 2, start_y + idx * line_h), line, font=font_body, fill=ink)
-
-    dt_msk = datetime.fromtimestamp(timestamp_sec, tz=MSK_TZ).strftime("%d.%m.%Y %H:%M")
-    short_hash = short_addr(tx_hash)
-    meta_y = int(h * 0.875)
-
-    draw.text((int(w * 0.07), meta_y), f"ОТ: {sender_label}", font=font_meta, fill=muted)
-    date_str = f"ДАТА: {dt_msk}"
-    date_box = draw.textbbox((0, 0), date_str, font=font_meta)
-    draw.text(((w - (date_box[2] - date_box[0])) // 2, meta_y), date_str, font=font_meta, fill=muted)
-    tx_str = f"ТХ / ХЭШ: {short_hash}"
-    tx_box = draw.textbbox((0, 0), tx_str, font=font_meta)
-    draw.text((w - int(w * 0.07) - (tx_box[2] - tx_box[0]), meta_y), tx_str, font=font_meta, fill=muted)
-
-    out = BytesIO()
-    img.save(out, format="PNG", optimize=True)
-    return out.getvalue()
-
-
-async def send_to_channel(
-    session: aiohttp.ClientSession,
-    card_png: bytes,
-    amount_ton: float,
-    sender_label: str,
-    tx_hash: str,
-) -> None:
-    if not BOT_TOKEN or not CHANNEL_ID:
-        raise RuntimeError("BOT_TOKEN or CHANNEL_ID is not set")
-
-    caption = (
-        f"Новое письмо в блокчейне\n"
-        f"Сумма: {amount_ton:.4f} TON\n"
-        f"От: {sender_label}\n"
-        f"TX: `{tx_hash}`"
+    amount_font = fit_font(draw, amount_text, int(w * 0.22), int(h * 0.052))
+    ab = draw.textbbox((0, 0), amount_text, font=amount_font)
+    aw, ah = ab[2] - ab[0], ab[3] - ab[1]
+    draw.text(
+        (int(w * 0.855 - aw / 2), int(h * 0.215 - ah / 2)),
+        amount_text,
+        font=amount_font,
+        fill=ink,
     )
+
+    box_left = int(w * 0.11)
+    box_right = int(w * 0.89)
+    box_top = int(h * 0.34)
+    box_bottom = int(h * 0.80)
+    box_w = box_right - box_left
+    box_h = box_bottom - box_top
+
+    text_clean = comment[:900].strip()
+    max_font = int(h * 0.082) if len(text_clean) <= 40 else int(h * 0.058)
+    min_font = int(h * 0.026)
+
+    body_font, lines, line_h, total_h = fit_body_layout(
+        draw, text_clean, box_w, box_h, max_size=max_font, min_size=min_font
+    )
+
+    start_y = box_top + (box_h - total_h) // 2
+    center_x = w // 2
+    align_center = len(lines) <= 4
+
+    for i, line in enumerate(lines):
+        y = start_y + i * line_h
+        if align_center:
+            lb = draw.textbbox((0, 0), line, font=body_font)
+            lw = lb[2] - lb[0]
+            draw.text((int(center_x - lw / 2), y), line, font=body_font, fill=ink)
+        else:
+            draw.text((box_left, y), line, font=body_font, fill=ink)
+
+    meta_y = int(h * 0.872)
+    date_str = dt.datetime.fromtimestamp(utime or 0, tz=DISPLAY_TZ).strftime(
+        "%d.%m.%Y %H:%M"
+    )
+    hash_txt = short_addr(tx_hash)
+
+    sender_font = fit_font(draw, sender_label, int(w * 0.22), int(h * 0.030))
+    date_font = fit_font(draw, date_str, int(w * 0.18), int(h * 0.025))
+    hash_font = fit_font(draw, hash_txt, int(w * 0.18), int(h * 0.030))
+
+    def draw_centered(txt: str, cx: float, font):
+        b = draw.textbbox((0, 0), txt, font=font)
+        tw = b[2] - b[0]
+        draw.text((int(cx - tw / 2), meta_y), txt, font=font, fill=muted)
+
+    draw_centered(sender_label, w * 0.21, sender_font)
+    draw_centered(date_str, w * 0.525, date_font)
+    draw_centered(hash_txt, w * 0.85, hash_font)
+
+    buf = io.BytesIO()
+    img.save(buf, format="PNG", optimize=True)
+    return buf.getvalue()
+
+
+async def collect_channel_tail_hashes(session: aiohttp.ClientSession) -> set[str]:
+    found: set[str] = set()
+    url = f"https://api.telegram.org/bot{BOT_TOKEN}/getUpdates"
+    try:
+        async with session.get(url, params={"limit": 100, "timeout": 0}) as resp:
+            if resp.status != 200:
+                return found
+            data = await resp.json()
+        for item in data.get("result") or []:
+            msg = item.get("channel_post") or item.get("edited_channel_post") or {}
+            chat = msg.get("chat") or {}
+            username = (chat.get("username") or "").lower()
+            if CHANNEL_ID.lstrip("@").lower() == username or str(chat.get("id")) == CHANNEL_ID:
+                blob = " ".join(
+                    filter(
+                        None,
+                        [
+                            msg.get("caption") or "",
+                            msg.get("text") or "",
+                        ],
+                    )
+                )
+                for token in blob.replace("/", " ").replace("=", " ").split():
+                    cleaned = token.strip(".,()[]\"'<>")
+                    if len(cleaned) >= 32 and all(c.isalnum() or c in "+/_-" for c in cleaned):
+                        found.add(cleaned)
+    except Exception as exc:
+        print(f"[worker] tail check warning: {exc}")
+    return found
+
+
+async def send_text_post(session: aiohttp.ClientSession, text: str) -> None:
+    url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
+    payload = {
+        "chat_id": CHANNEL_ID,
+        "text": text,
+        "parse_mode": "HTML",
+        "disable_web_page_preview": True,
+    }
+    async with session.post(url, json=payload) as resp:
+        resp.raise_for_status()
+
+
+async def send_photo_post(
+    session: aiohttp.ClientSession, image_bytes: bytes, caption: str
+) -> None:
+    url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendPhoto"
     form = aiohttp.FormData()
     form.add_field("chat_id", CHANNEL_ID)
     form.add_field("caption", caption)
-    form.add_field("parse_mode", "Markdown")
-    form.add_field("photo", card_png, filename="letter.png", content_type="image/png")
-
-    url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendPhoto"
-    async with session.post(url, data=form, timeout=aiohttp.ClientTimeout(total=25)) as resp:
-        body = await resp.text()
-        if resp.status != 200:
-            raise RuntimeError(f"Telegram sendPhoto failed: status={resp.status} body={body}")
+    form.add_field("parse_mode", "HTML")
+    form.add_field(
+        "photo", image_bytes, filename="letter.png", content_type="image/png"
+    )
+    async with session.post(url, data=form) as resp:
+        resp.raise_for_status()
 
 
-def extract_tx_fields(tx: dict) -> Optional[tuple[str, str, float, str, int]]:
-    tx_id = tx.get("transaction_id") or {}
-    tx_hash = (tx_id.get("hash") or tx.get("hash") or "").strip()
-    lt = str(tx_id.get("lt") or tx.get("lt") or "")
-    tx_key = f"{lt}:{tx_hash}" if (lt or tx_hash) else ""
-    if not tx_key:
-        return None
+async def run_worker() -> None:
+    start_health_server()
+    conn = init_db()
+    headers = {"X-API-Key": TONCENTER_API_KEY} if TONCENTER_API_KEY else {}
+    first_cycle = True
 
-    utime = int(tx.get("utime") or 0)
-    in_msg = tx.get("in_msg") or {}
-    source = (in_msg.get("source") or "").strip()
-    value_nano = int(in_msg.get("value") or 0)
-    amount_ton = value_nano / 1e9
+    async with aiohttp.ClientSession(headers=headers) as session:
+        while True:
+            WAKE_EVENT.clear()
+            try:
+                tail_hashes = await collect_channel_tail_hashes(session)
+                for h in tail_hashes:
+                    SEEN_TXS.add(h)
+                    conn.execute(
+                        "INSERT OR IGNORE INTO processed_txs (tx_hash) VALUES (?)",
+                        (h,),
+                    )
+                if tail_hashes:
+                    conn.commit()
 
-    msg_text = (in_msg.get("message") or "").strip()
-    if not msg_text:
-        msg_data = in_msg.get("msg_data") or {}
-        if msg_data.get("@type") == "msg.dataText":
-            msg_text = (msg_data.get("text") or "").strip()
+                params = {
+                    "address": TARGET_WALLET,
+                    "limit": 30,
+                    "archival": "false",
+                }
+                async with session.get(TONCENTER_URL, params=params) as resp:
+                    resp.raise_for_status()
+                    data = await resp.json()
 
-    if not source or amount_ton < MIN_TON or not msg_text:
-        return None
+                if not data.get("ok"):
+                    raise RuntimeError(f"Toncenter response not ok: {data}")
 
-    return tx_key, source, amount_ton, msg_text, utime or int(time.time())
+                txs = data.get("result") or []
+                now_ts = int(dt.datetime.now(dt.timezone.utc).timestamp())
 
+                for tx in reversed(txs):
+                    tx_id = tx.get("transaction_id") or {}
+                    tx_hash = tx_id.get("hash")
+                    if not tx_hash:
+                        continue
 
-async def process_transactions(session: aiohttp.ClientSession, txs: list[dict]) -> int:
-    published = 0
-    now = int(time.time())
+                    in_msg = tx.get("in_msg") or {}
+                    amount_ton = int(in_msg.get("value") or 0) / 1e9
+                    sender = in_msg.get("source") or "unknown"
+                    utime = int(tx.get("utime") or 0)
+                    comment = extract_comment(tx)
 
-    for tx in txs:
-        parsed = extract_tx_fields(tx)
-        if not parsed:
-            continue
-        tx_key, source, amount_ton, msg_text, utime = parsed
+                    already_seen = tx_hash in SEEN_TXS or bool(
+                        conn.execute(
+                            "SELECT 1 FROM processed_txs WHERE tx_hash = ?",
+                            (tx_hash,),
+                        ).fetchone()
+                    )
 
-        if now - utime > MAX_AGE_SECONDS:
-            continue
-        if is_tx_processed(tx_key):
-            continue
+                    conn.execute(
+                        "INSERT OR IGNORE INTO processed_txs (tx_hash) VALUES (?)",
+                        (tx_hash,),
+                    )
+                    conn.commit()
+                    SEEN_TXS.add(tx_hash)
 
-        tx_hash = tx_key.split(":", 1)[-1]
-        sender_label = await resolve_sender_label(session, source)
-        card_png = render_letter_card(
-            amount_ton=amount_ton,
-            message=msg_text,
-            sender_label=sender_label,
-            tx_hash=tx_hash,
-            timestamp_sec=utime,
-        )
-        await send_to_channel(session, card_png, amount_ton, sender_label, tx_hash)
-        mark_tx_processed(tx_key)
-        published += 1
-        print(f"[worker] published tx={tx_key} amount={amount_ton:.4f} sender={sender_label}")
+                    if already_seen:
+                        continue
 
-    return published
+                    if SYNC_ONLY or (first_cycle and QUIET_FIRST_BOOT):
+                        continue
 
+                    if MAX_AGE_HOURS > 0 and utime and (now_ts - utime) > MAX_AGE_HOURS * 3600:
+                        continue
 
-async def poll_toncenter(session: aiohttp.ClientSession) -> None:
-    if not TARGET_WALLET:
-        return
-    params = {"address": TARGET_WALLET, "limit": "20", "archival": "true"}
-    if TONCENTER_API_KEY:
-        params["api_key"] = TONCENTER_API_KEY
+                    if amount_ton < MIN_TON or not comment:
+                        continue
 
-    url = "https://toncenter.com/api/v2/getTransactions"
-    async with session.get(url, params=params, timeout=aiohttp.ClientTimeout(total=15)) as resp:
-        if resp.status != 200:
-            raise RuntimeError(f"Toncenter status={resp.status}")
-        data = await resp.json()
-        if not data.get("ok"):
-            raise RuntimeError(f"Toncenter payload not ok: {data}")
-        txs = data.get("result") or []
-        await process_transactions(session, txs)
+                    sender_label, resolved_domain = await resolve_sender_label(
+                        session, conn, sender
+                    )
+                    clipped = comment[:1500]
+                    tx_url = to_tonviewer_tx_url(tx_hash)
+                    sender_html = (
+                        f"@{html.escape(resolved_domain)} "
+                        f"(<code>{html.escape(short_addr(sender))}</code>)"
+                        if resolved_domain
+                        else f"<code>{html.escape(short_addr(sender))}</code>"
+                    )
+                    caption = (
+                        f"✉️ <b>Письмо в блокчейне</b> · <b>{amount_ton:.2f} TON</b>\n"
+                        f"От: {sender_html} · "
+                        f"<a href=\"{tx_url}\">Проверить в Tonviewer</a>"
+                    )
 
+                    card = render_letter_card(
+                        clipped, sender_label, amount_ton, tx_hash, utime
+                    )
+                    if card:
+                        await send_photo_post(session, card, caption)
+                    else:
+                        await send_text_post(
+                            session,
+                            f"{caption}\n\n{html.escape(clipped)}",
+                        )
+                    await asyncio.sleep(0.4)
 
-async def background_poll_loop(app: web.Application) -> None:
-    session: aiohttp.ClientSession = app["session"]
-    while True:
-        try:
-            await poll_toncenter(session)
-        except asyncio.CancelledError:
-            break
-        except Exception as exc:
-            print(f"[worker] error: {exc}")
-        await asyncio.sleep(POLL_INTERVAL_SECONDS)
+                first_cycle = False
 
+            except Exception as exc:
+                print(f"[worker] error: {exc}")
 
-async def health_handler(request: web.Request) -> web.Response:
-    return web.Response(text="OK")
+            if SYNC_ONLY or RUN_ONCE:
+                print("[worker] run complete, exiting.")
+                break
 
-
-async def webhook_handler(request: web.Request) -> web.Response:
-    if WEBHOOK_SECRET:
-        provided = request.headers.get("X-Webhook-Secret", "")
-        if provided != WEBHOOK_SECRET:
-            return web.Response(status=401, text="unauthorized")
-
-    try:
-        payload = await request.json()
-    except Exception:
-        return web.Response(status=400, text="invalid json")
-
-    txs: list[dict] = []
-    if isinstance(payload, list):
-        txs = payload
-    elif isinstance(payload, dict):
-        if isinstance(payload.get("transactions"), list):
-            txs = payload["transactions"]
-        elif isinstance(payload.get("result"), list):
-            txs = payload["result"]
-        elif payload.get("in_msg") or payload.get("transaction_id"):
-            txs = [payload]
-
-    session: aiohttp.ClientSession = request.app["session"]
-    try:
-        count = await process_transactions(session, txs)
-    except Exception as exc:
-        print(f"[worker] error in webhook: {exc}")
-        return web.Response(status=500, text="error")
-
-    digest = hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()[:12]
-    return web.json_response({"ok": True, "published": count, "digest": digest})
-
-
-async def on_startup(app: web.Application) -> None:
-    init_db()
-    app["session"] = aiohttp.ClientSession()
-    app["poll_task"] = asyncio.create_task(background_poll_loop(app))
-
-
-async def on_cleanup(app: web.Application) -> None:
-    poll_task = app.get("poll_task")
-    if poll_task:
-        poll_task.cancel()
-        await asyncio.gather(poll_task, return_exceptions=True)
-    session = app.get("session")
-    if session:
-        await session.close()
-
-
-def create_app() -> web.Application:
-    app = web.Application()
-    app.router.add_get("/", health_handler)
-    app.router.add_post("/webhook", webhook_handler)
-    app.on_startup.append(on_startup)
-    app.on_cleanup.append(on_cleanup)
-    return app
+            await asyncio.to_thread(WAKE_EVENT.wait, POLL_INTERVAL)
 
 
 if __name__ == "__main__":
-    web.run_app(create_app(), host="0.0.0.0", port=PORT)
+    asyncio.run(run_worker())
