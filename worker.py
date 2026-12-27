@@ -9,6 +9,7 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import quote
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import aiohttp
 from dotenv import load_dotenv
@@ -36,6 +37,17 @@ MAX_AGE_HOURS = int(os.environ.get("MAX_AGE_HOURS", "0"))
 DB_PATH = os.environ.get("DB_PATH", "/tmp/letters.db").strip()
 WEB_PORT = int(os.environ.get("PORT", "10000"))
 QUIET_FIRST_BOOT = os.environ.get("QUIET_FIRST_BOOT", "0") == "1"
+TZ_NAME = os.environ.get("TZ_NAME", "Europe/Moscow").strip()
+
+
+def load_timezone(tz_name: str) -> dt.tzinfo:
+    try:
+        return ZoneInfo(tz_name or "Europe/Moscow")
+    except ZoneInfoNotFoundError:
+        return dt.timezone(dt.timedelta(hours=3))
+
+
+DISPLAY_TZ = load_timezone(TZ_NAME)
 
 BASE_DIR = Path(__file__).resolve().parent
 ASSETS_DIR = BASE_DIR / "assets"
@@ -57,7 +69,6 @@ class HealthHandler(BaseHTTPRequestHandler):
         self.wfile.write(b"OK")
 
     def do_POST(self):
-        # Принимаем webhook от TonAPI и сразу будим цикл опроса
         content_length = int(self.headers.get("Content-Length", "0") or 0)
         if content_length > 0:
             self.rfile.read(content_length)
@@ -309,7 +320,9 @@ def render_letter_card(
             draw.text((box_left, y), line, font=body_font, fill=ink)
 
     meta_y = int(h * 0.872)
-    date_str = dt.datetime.fromtimestamp(utime or 0).strftime("%d.%m.%Y %H:%M")
+    date_str = dt.datetime.fromtimestamp(utime or 0, tz=DISPLAY_TZ).strftime(
+        "%d.%m.%Y %H:%M"
+    )
     hash_txt = short_addr(tx_hash)
 
     sender_font = fit_font(draw, sender_label, int(w * 0.22), int(h * 0.030))
@@ -499,7 +512,6 @@ async def run_worker() -> None:
                 print("[worker] run complete, exiting.")
                 break
 
-            # Ждём POLL_INTERVAL или просыпаемся мгновенно по сигналу webhook
             await asyncio.to_thread(WAKE_EVENT.wait, POLL_INTERVAL)
 
 
