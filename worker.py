@@ -31,6 +31,7 @@ RUN_ONCE = os.environ.get("RUN_ONCE", "0") == "1"
 MAX_AGE_HOURS = int(os.environ.get("MAX_AGE_HOURS", "24"))
 DB_PATH = os.environ.get("DB_PATH", "/tmp/letters.db").strip()
 WEB_PORT = int(os.environ.get("PORT", "10000"))
+QUIET_FIRST_BOOT = os.environ.get("QUIET_FIRST_BOOT", "1") == "1"
 
 BASE_DIR = Path(__file__).resolve().parent
 ASSETS_DIR = BASE_DIR / "assets"
@@ -149,7 +150,6 @@ def render_letter_card(
     ink = (30, 42, 58)
     muted = (75, 90, 110)
 
-    # Сумма в правом верхнем углу
     amount_text = f"+ {amount_ton:.2f} TON"
     amount_font = fit_font(draw, amount_text, int(w * 0.22), int(h * 0.052))
     ab = draw.textbbox((0, 0), amount_text, font=amount_font)
@@ -161,7 +161,6 @@ def render_letter_card(
         fill=ink,
     )
 
-    # Тело письма ниже штампа
     body_font = load_font(int(h * 0.043))
     lines = wrap_text(draw, comment[:650], body_font, int(w * 0.76))[:9]
     line_h = int(h * 0.062)
@@ -170,7 +169,6 @@ def render_letter_card(
     for i, line in enumerate(lines):
         draw.text((left_x, start_y + i * line_h), line, font=body_font, fill=ink)
 
-    # Нижняя строка: ОТ / ДАТА / ТХ / ХЭШ
     meta_y = int(h * 0.872)
     date_str = dt.datetime.fromtimestamp(utime or 0).strftime("%d.%m.%Y %H:%M")
 
@@ -193,6 +191,38 @@ def render_letter_card(
     buf = io.BytesIO()
     img.save(buf, format="PNG", optimize=True)
     return buf.getvalue()
+
+
+async def collect_channel_tail_hashes(session: aiohttp.ClientSession) -> set[str]:
+    """Читает хвост апдейтов бота, чтобы подхватить уже ушедшие в канал хэши."""
+    found: set[str] = set()
+    url = f"https://api.telegram.org/bot{BOT_TOKEN}/getUpdates"
+    try:
+        async with session.get(url, params={"limit": 100, "timeout": 0}) as resp:
+            if resp.status != 200:
+                return found
+            data = await resp.json()
+        for item in data.get("result") or []:
+            msg = item.get("channel_post") or item.get("edited_channel_post") or {}
+            chat = msg.get("chat") or {}
+            username = (chat.get("username") or "").lower()
+            if CHANNEL_ID.lstrip("@").lower() == username or str(chat.get("id")) == CHANNEL_ID:
+                blob = " ".join(
+                    filter(
+                        None,
+                        [
+                            msg.get("caption") or "",
+                            msg.get("text") or "",
+                        ],
+                    )
+                )
+                for token in blob.replace("/", " ").replace("=", " ").split():
+                    cleaned = token.strip(".,()[]\"'<>")
+                    if len(cleaned) >= 32 and all(c.isalnum() or c in "+/_-" for c in cleaned):
+                        found.add(cleaned)
+    except Exception as exc:
+        print(f"[worker] tail check warning: {exc}")
+    return found
 
 
 async def send_text_post(session: aiohttp.ClientSession, text: str) -> None:
@@ -226,10 +256,21 @@ async def run_worker() -> None:
     start_health_server()
     conn = init_db()
     headers = {"X-API-Key": TONCENTER_API_KEY} if TONCENTER_API_KEY else {}
+    first_cycle = True
 
     async with aiohttp.ClientSession(headers=headers) as session:
         while True:
             try:
+                tail_hashes = await collect_channel_tail_hashes(session)
+                for h in tail_hashes:
+                    SEEN_TXS.add(h)
+                    conn.execute(
+                        "INSERT OR IGNORE INTO processed_txs (tx_hash) VALUES (?)",
+                        (h,),
+                    )
+                if tail_hashes:
+                    conn.commit()
+
                 params = {
                     "address": TARGET_WALLET,
                     "limit": 30,
@@ -257,25 +298,25 @@ async def run_worker() -> None:
                     utime = int(tx.get("utime") or 0)
                     comment = extract_comment(tx)
 
-                    tx_key = f"{tx_hash}:{utime}"
-
-                    if tx_key in SEEN_TXS:
-                        continue
-
-                    if conn.execute(
-                        "SELECT 1 FROM processed_txs WHERE tx_hash = ?", (tx_key,)
-                    ).fetchone():
-                        SEEN_TXS.add(tx_key)
-                        continue
+                    already_seen = tx_hash in SEEN_TXS or bool(
+                        conn.execute(
+                            "SELECT 1 FROM processed_txs WHERE tx_hash = ?",
+                            (tx_hash,),
+                        ).fetchone()
+                    )
 
                     conn.execute(
                         "INSERT OR IGNORE INTO processed_txs (tx_hash) VALUES (?)",
-                        (tx_key,),
+                        (tx_hash,),
                     )
                     conn.commit()
-                    SEEN_TXS.add(tx_key)
+                    SEEN_TXS.add(tx_hash)
 
-                    if SYNC_ONLY:
+                    if already_seen:
+                        continue
+
+                    # Тихий старт: на первом проходе после рестарта запоминаем историю и не спамим
+                    if SYNC_ONLY or (first_cycle and QUIET_FIRST_BOOT):
                         continue
 
                     if utime and (now_ts - utime) > MAX_AGE_HOURS * 3600:
@@ -301,6 +342,8 @@ async def run_worker() -> None:
                             f"{caption}\n\n{html.escape(clipped)}",
                         )
                     await asyncio.sleep(0.4)
+
+                first_cycle = False
 
             except Exception as exc:
                 print(f"[worker] error: {exc}")
