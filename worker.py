@@ -25,6 +25,7 @@ BOT_TOKEN = os.environ["BOT_TOKEN"].strip()
 TARGET_WALLET = os.environ["TARGET_WALLET"].strip()
 CHANNEL_ID = os.environ.get("CHANNEL_ID", "@blockchainmessage").strip()
 TONCENTER_API_KEY = os.environ.get("TONCENTER_API_KEY", "").strip()
+TONAPI_KEY = os.environ.get("TONAPI_KEY", "").strip()
 
 MIN_TON = float(os.environ.get("MIN_TON", "0.05"))
 POLL_INTERVAL = int(os.environ.get("POLL_INTERVAL", "60"))
@@ -40,7 +41,10 @@ ASSETS_DIR = BASE_DIR / "assets"
 FONT_PATH = ASSETS_DIR / "font.ttf"
 
 TONCENTER_URL = "https://toncenter.com/api/v2/getTransactions"
+TONAPI_ACCOUNT_URL = "https://tonapi.io/v2/accounts"
+
 SEEN_TXS: set[str] = set()
+USERNAME_CACHE: dict[str, str | None] = {}
 
 
 class HealthHandler(BaseHTTPRequestHandler):
@@ -69,6 +73,12 @@ def init_db(path: str = DB_PATH) -> sqlite3.Connection:
         "CREATE TABLE IF NOT EXISTS processed_txs ("
         "tx_hash TEXT PRIMARY KEY, "
         "created_at DATETIME DEFAULT CURRENT_TIMESTAMP)"
+    )
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS address_labels ("
+        "address TEXT PRIMARY KEY, "
+        "label TEXT, "
+        "updated_at DATETIME DEFAULT CURRENT_TIMESTAMP)"
     )
     conn.commit()
     return conn
@@ -103,6 +113,50 @@ def to_tonviewer_tx_url(tx_hash: str) -> str:
     if len(raw) == 64 and all(c in "0123456789abcdefABCDEF" for c in raw):
         return f"https://tonviewer.com/transaction/{raw.lower()}"
     return f"https://tonviewer.com/transaction/{quote(raw, safe='')}"
+
+
+async def resolve_sender_label(
+    session: aiohttp.ClientSession, conn: sqlite3.Connection, sender: str
+) -> tuple[str, str | None]:
+    """Возвращает (метка_для_конверта, username_или_None) с кэшем в памяти и SQLite."""
+    addr = (sender or "").strip()
+    if not addr or addr == "unknown":
+        return "unknown", None
+
+    if addr in USERNAME_CACHE:
+        cached = USERNAME_CACHE[addr]
+        return (f"@{cached}", cached) if cached else (short_addr(addr), None)
+
+    row = conn.execute(
+        "SELECT label FROM address_labels WHERE address = ?", (addr,)
+    ).fetchone()
+    if row is not None:
+        cached = (row[0] or "").strip() or None
+        USERNAME_CACHE[addr] = cached
+        return (f"@{cached}", cached) if cached else (short_addr(addr), None)
+
+    domain: str | None = None
+    try:
+        headers = {"Authorization": f"Bearer {TONAPI_KEY}"} if TONAPI_KEY else {}
+        url = f"{TONAPI_ACCOUNT_URL}/{quote(addr, safe='')}"
+        async with session.get(url, headers=headers, timeout=aiohttp.ClientTimeout(total=8)) as resp:
+            if resp.status == 200:
+                data = await resp.json()
+                raw_name = (data.get("name") or "").strip()
+                if raw_name:
+                    domain = raw_name.lstrip("@")
+    except Exception as exc:
+        print(f"[worker] dns resolve warning for {short_addr(addr)}: {exc}")
+
+    USERNAME_CACHE[addr] = domain
+    conn.execute(
+        "INSERT OR REPLACE INTO address_labels (address, label, updated_at) "
+        "VALUES (?, ?, CURRENT_TIMESTAMP)",
+        (addr, domain or ""),
+    )
+    conn.commit()
+
+    return (f"@{domain}", domain) if domain else (short_addr(addr), None)
 
 
 def pick_template(amount_ton: float) -> Path:
@@ -154,7 +208,11 @@ def wrap_text(draw, text: str, font, max_width: int) -> list[str]:
 
 
 def render_letter_card(
-    comment: str, sender: str, amount_ton: float, tx_hash: str, utime: int
+    comment: str,
+    sender_label: str,
+    amount_ton: float,
+    tx_hash: str,
+    utime: int,
 ) -> bytes | None:
     if not PIL_AVAILABLE:
         return None
@@ -189,11 +247,9 @@ def render_letter_card(
 
     meta_y = int(h * 0.872)
     date_str = dt.datetime.fromtimestamp(utime or 0).strftime("%d.%m.%Y %H:%M")
-
-    sender_txt = short_addr(sender)
     hash_txt = short_addr(tx_hash)
 
-    sender_font = fit_font(draw, sender_txt, int(w * 0.20), int(h * 0.030))
+    sender_font = fit_font(draw, sender_label, int(w * 0.22), int(h * 0.030))
     date_font = fit_font(draw, date_str, int(w * 0.22), int(h * 0.028))
     hash_font = fit_font(draw, hash_txt, int(w * 0.18), int(h * 0.030))
 
@@ -202,7 +258,7 @@ def render_letter_card(
         tw = b[2] - b[0]
         draw.text((int(center_x - tw / 2), meta_y), txt, font=font, fill=muted)
 
-    draw_centered(sender_txt, w * 0.21, sender_font)
+    draw_centered(sender_label, w * 0.21, sender_font)
     draw_centered(date_str, w * 0.54, date_font)
     draw_centered(hash_txt, w * 0.85, hash_font)
 
@@ -341,15 +397,26 @@ async def run_worker() -> None:
                     if amount_ton < MIN_TON or not comment:
                         continue
 
+                    sender_label, resolved_domain = await resolve_sender_label(
+                        session, conn, sender
+                    )
                     clipped = comment[:1500]
                     tx_url = to_tonviewer_tx_url(tx_hash)
+                    sender_html = (
+                        f"@{html.escape(resolved_domain)} "
+                        f"(<code>{html.escape(short_addr(sender))}</code>)"
+                        if resolved_domain
+                        else f"<code>{html.escape(short_addr(sender))}</code>"
+                    )
                     caption = (
                         f"✉️ <b>Письмо в блокчейне</b> · <b>{amount_ton:.2f} TON</b>\n"
-                        f"От: <code>{html.escape(short_addr(sender))}</code> · "
+                        f"От: {sender_html} · "
                         f"<a href=\"{tx_url}\">Проверить в Tonviewer</a>"
                     )
 
-                    card = render_letter_card(clipped, sender, amount_ton, tx_hash, utime)
+                    card = render_letter_card(
+                        clipped, sender_label, amount_ton, tx_hash, utime
+                    )
                     if card:
                         await send_photo_post(session, card, caption)
                     else:
