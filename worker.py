@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import datetime as dt
 import html
 import io
@@ -7,6 +8,7 @@ import sqlite3
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import quote
 
 import aiohttp
 from dotenv import load_dotenv
@@ -85,6 +87,22 @@ def short_addr(addr: str) -> str:
     if len(addr) <= 12:
         return addr or "unknown"
     return f"{addr[:5]}...{addr[-4:]}"
+
+
+def to_tonviewer_tx_url(tx_hash: str) -> str:
+    raw = (tx_hash or "").strip()
+    if not raw:
+        return f"https://tonviewer.com/{TARGET_WALLET}"
+    try:
+        padded = raw + "=" * (-len(raw) % 4)
+        decoded = base64.b64decode(padded, altchars=b"-_")
+        if len(decoded) == 32:
+            return f"https://tonviewer.com/transaction/{decoded.hex()}"
+    except Exception:
+        pass
+    if len(raw) == 64 and all(c in "0123456789abcdefABCDEF" for c in raw):
+        return f"https://tonviewer.com/transaction/{raw.lower()}"
+    return f"https://tonviewer.com/transaction/{quote(raw, safe='')}"
 
 
 def pick_template(amount_ton: float) -> Path:
@@ -194,7 +212,6 @@ def render_letter_card(
 
 
 async def collect_channel_tail_hashes(session: aiohttp.ClientSession) -> set[str]:
-    """Читает хвост апдейтов бота, чтобы подхватить уже ушедшие в канал хэши."""
     found: set[str] = set()
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/getUpdates"
     try:
@@ -315,7 +332,6 @@ async def run_worker() -> None:
                     if already_seen:
                         continue
 
-                    # Тихий старт: на первом проходе после рестарта запоминаем историю и не спамим
                     if SYNC_ONLY or (first_cycle and QUIET_FIRST_BOOT):
                         continue
 
@@ -326,7 +342,7 @@ async def run_worker() -> None:
                         continue
 
                     clipped = comment[:1500]
-                    tx_url = f"https://tonviewer.com/transaction/{tx_hash}"
+                    tx_url = to_tonviewer_tx_url(tx_hash)
                     caption = (
                         f"✉️ <b>Письмо в блокчейне</b> · <b>{amount_ton:.2f} TON</b>\n"
                         f"От: <code>{html.escape(short_addr(sender))}</code> · "
