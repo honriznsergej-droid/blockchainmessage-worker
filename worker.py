@@ -31,7 +31,8 @@ MIN_TON = float(os.environ.get("MIN_TON", "0.05"))
 POLL_INTERVAL = int(os.environ.get("POLL_INTERVAL", "60"))
 SYNC_ONLY = os.environ.get("SYNC_ONLY", "0") == "1"
 RUN_ONCE = os.environ.get("RUN_ONCE", "0") == "1"
-MAX_AGE_HOURS = int(os.environ.get("MAX_AGE_HOURS", "1"))
+# 0 = без ограничения по возрасту транзакции (публиковать все новые, которых нет в БД)
+MAX_AGE_HOURS = int(os.environ.get("MAX_AGE_HOURS", "0"))
 DB_PATH = os.environ.get("DB_PATH", "/tmp/letters.db").strip()
 WEB_PORT = int(os.environ.get("PORT", "10000"))
 QUIET_FIRST_BOOT = os.environ.get("QUIET_FIRST_BOOT", "0") == "1"
@@ -45,6 +46,7 @@ TONAPI_ACCOUNT_URL = "https://tonapi.io/v2/accounts"
 
 SEEN_TXS: set[str] = set()
 USERNAME_CACHE: dict[str, str | None] = {}
+WAKE_EVENT = threading.Event()
 
 
 class HealthHandler(BaseHTTPRequestHandler):
@@ -53,6 +55,19 @@ class HealthHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "text/plain; charset=utf-8")
         self.end_headers()
         self.wfile.write(b"OK")
+
+    def do_POST(self):
+        # Принимаем webhook от TonAPI и сразу будим цикл опроса
+        content_length = int(self.headers.get("Content-Length", "0") or 0)
+        if content_length > 0:
+            self.rfile.read(content_length)
+
+        WAKE_EVENT.set()
+
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.end_headers()
+        self.wfile.write(b'{"ok": true}')
 
     def log_message(self, format, *args):
         return
@@ -216,7 +231,6 @@ def fit_body_layout(
     max_size: int,
     min_size: int,
 ):
-    """Подбирает размер шрифта и переносы так, чтобы текст целиком помещался в область."""
     for size in range(max_size, min_size - 1, -2):
         font = load_font(size)
         lines = wrap_text(draw, text, font, box_w)
@@ -255,7 +269,6 @@ def render_letter_card(
     ink = (30, 42, 58)
     muted = (75, 90, 110)
 
-    # Сумма в правом верхнем углу
     amount_text = f"+ {amount_ton:.2f} TON"
     amount_font = fit_font(draw, amount_text, int(w * 0.22), int(h * 0.052))
     ab = draw.textbbox((0, 0), amount_text, font=amount_font)
@@ -267,7 +280,6 @@ def render_letter_card(
         fill=ink,
     )
 
-    # Рабочая область для тела письма
     box_left = int(w * 0.11)
     box_right = int(w * 0.89)
     box_top = int(h * 0.34)
@@ -283,7 +295,6 @@ def render_letter_card(
         draw, text_clean, box_w, box_h, max_size=max_font, min_size=min_font
     )
 
-    # Центрируем блок по вертикали внутри рабочей области
     start_y = box_top + (box_h - total_h) // 2
     center_x = w // 2
     align_center = len(lines) <= 4
@@ -297,7 +308,6 @@ def render_letter_card(
         else:
             draw.text((box_left, y), line, font=body_font, fill=ink)
 
-    # Нижняя строка метаданных
     meta_y = int(h * 0.872)
     date_str = dt.datetime.fromtimestamp(utime or 0).strftime("%d.%m.%Y %H:%M")
     hash_txt = short_addr(tx_hash)
@@ -386,6 +396,7 @@ async def run_worker() -> None:
 
     async with aiohttp.ClientSession(headers=headers) as session:
         while True:
+            WAKE_EVENT.clear()
             try:
                 tail_hashes = await collect_channel_tail_hashes(session)
                 for h in tail_hashes:
@@ -444,7 +455,7 @@ async def run_worker() -> None:
                     if SYNC_ONLY or (first_cycle and QUIET_FIRST_BOOT):
                         continue
 
-                    if utime and (now_ts - utime) > MAX_AGE_HOURS * 3600:
+                    if MAX_AGE_HOURS > 0 and utime and (now_ts - utime) > MAX_AGE_HOURS * 3600:
                         continue
 
                     if amount_ton < MIN_TON or not comment:
@@ -488,7 +499,8 @@ async def run_worker() -> None:
                 print("[worker] run complete, exiting.")
                 break
 
-            await asyncio.sleep(POLL_INTERVAL)
+            # Ждём POLL_INTERVAL или просыпаемся мгновенно по сигналу webhook
+            await asyncio.to_thread(WAKE_EVENT.wait, POLL_INTERVAL)
 
 
 if __name__ == "__main__":
