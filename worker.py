@@ -31,10 +31,10 @@ MIN_TON = float(os.environ.get("MIN_TON", "0.05"))
 POLL_INTERVAL = int(os.environ.get("POLL_INTERVAL", "60"))
 SYNC_ONLY = os.environ.get("SYNC_ONLY", "0") == "1"
 RUN_ONCE = os.environ.get("RUN_ONCE", "0") == "1"
-MAX_AGE_HOURS = int(os.environ.get("MAX_AGE_HOURS", "24"))
+MAX_AGE_HOURS = int(os.environ.get("MAX_AGE_HOURS", "1"))
 DB_PATH = os.environ.get("DB_PATH", "/tmp/letters.db").strip()
 WEB_PORT = int(os.environ.get("PORT", "10000"))
-QUIET_FIRST_BOOT = os.environ.get("QUIET_FIRST_BOOT", "1") == "1"
+QUIET_FIRST_BOOT = os.environ.get("QUIET_FIRST_BOOT", "0") == "1"
 
 BASE_DIR = Path(__file__).resolve().parent
 ASSETS_DIR = BASE_DIR / "assets"
@@ -118,7 +118,6 @@ def to_tonviewer_tx_url(tx_hash: str) -> str:
 async def resolve_sender_label(
     session: aiohttp.ClientSession, conn: sqlite3.Connection, sender: str
 ) -> tuple[str, str | None]:
-    """Возвращает (метка_для_конверта, username_или_None) с кэшем в памяти и SQLite."""
     addr = (sender or "").strip()
     if not addr or addr == "unknown":
         return "unknown", None
@@ -139,7 +138,9 @@ async def resolve_sender_label(
     try:
         headers = {"Authorization": f"Bearer {TONAPI_KEY}"} if TONAPI_KEY else {}
         url = f"{TONAPI_ACCOUNT_URL}/{quote(addr, safe='')}"
-        async with session.get(url, headers=headers, timeout=aiohttp.ClientTimeout(total=8)) as resp:
+        async with session.get(
+            url, headers=headers, timeout=aiohttp.ClientTimeout(total=8)
+        ) as resp:
             if resp.status == 200:
                 data = await resp.json()
                 raw_name = (data.get("name") or "").strip()
@@ -250,7 +251,7 @@ def render_letter_card(
     hash_txt = short_addr(tx_hash)
 
     sender_font = fit_font(draw, sender_label, int(w * 0.22), int(h * 0.030))
-    date_font = fit_font(draw, date_str, int(w * 0.22), int(h * 0.028))
+    date_font = fit_font(draw, date_str, int(w * 0.19), int(h * 0.026))
     hash_font = fit_font(draw, hash_txt, int(w * 0.18), int(h * 0.030))
 
     def draw_centered(txt: str, center_x: float, font):
@@ -259,7 +260,7 @@ def render_letter_card(
         draw.text((int(center_x - tw / 2), meta_y), txt, font=font, fill=muted)
 
     draw_centered(sender_label, w * 0.21, sender_font)
-    draw_centered(date_str, w * 0.54, date_font)
+    draw_centered(date_str, w * 0.535, date_font)
     draw_centered(hash_txt, w * 0.85, hash_font)
 
     buf = io.BytesIO()
