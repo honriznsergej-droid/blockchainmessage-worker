@@ -6,6 +6,7 @@ import io
 import os
 import sqlite3
 import threading
+import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import quote
@@ -55,6 +56,7 @@ FONT_PATH = ASSETS_DIR / "font.ttf"
 
 TONCENTER_URL = "https://toncenter.com/api/v2/getTransactions"
 TONAPI_ACCOUNT_URL = "https://tonapi.io/v2/accounts"
+TONAPI_DNS_BACKRESOLVE_URL = "https://tonapi.io/v2/accounts"
 
 SEEN_TXS: set[str] = set()
 USERNAME_CACHE: dict[str, str | None] = {}
@@ -118,8 +120,27 @@ def extract_comment(tx: dict) -> str:
     return ""
 
 
+def to_non_bounceable(addr: str) -> str:
+    raw = (addr or "").strip()
+    if not raw or not raw.startswith("EQ"):
+        return raw
+    try:
+        padded = raw + "=" * (-len(raw) % 4)
+        decoded = base64.urlsafe_b64decode(padded)
+        if len(decoded) != 36:
+            return raw
+        payload = bytearray(decoded[:34])
+        # 0x51 = non-bounceable (UQ), 0x11 = bounceable (EQ)
+        payload[0] = (payload[0] & 0x7F) | 0x40 if (payload[0] & 0x1F) == 0x11 else 0x51
+        crc = zlib.crc32(bytes(payload)) & 0xFFFF
+        full = bytes(payload) + crc.to_bytes(2, "big")
+        return base64.urlsafe_b64encode(full).decode("ascii").rstrip("=")
+    except Exception:
+        return raw
+
+
 def short_addr(addr: str) -> str:
-    addr = (addr or "").strip()
+    addr = to_non_bounceable(addr)
     if len(addr) <= 12:
         return addr or "unknown"
     return f"{addr[:5]}...{addr[-4:]}"
@@ -150,7 +171,7 @@ async def resolve_sender_label(
 
     if addr in USERNAME_CACHE:
         cached = USERNAME_CACHE[addr]
-        return (f"@{cached}", cached) if cached else (short_addr(addr), None)
+        return (cached, cached) if cached else (short_addr(addr), None)
 
     row = conn.execute(
         "SELECT label FROM address_labels WHERE address = ?", (addr,)
@@ -158,11 +179,12 @@ async def resolve_sender_label(
     if row is not None:
         cached = (row[0] or "").strip() or None
         USERNAME_CACHE[addr] = cached
-        return (f"@{cached}", cached) if cached else (short_addr(addr), None)
+        return (cached, cached) if cached else (short_addr(addr), None)
 
     domain: str | None = None
+    headers = {"Authorization": f"Bearer {TONAPI_KEY}"} if TONAPI_KEY else {}
+
     try:
-        headers = {"Authorization": f"Bearer {TONAPI_KEY}"} if TONAPI_KEY else {}
         url = f"{TONAPI_ACCOUNT_URL}/{quote(addr, safe='')}"
         async with session.get(
             url, headers=headers, timeout=aiohttp.ClientTimeout(total=8)
@@ -175,6 +197,26 @@ async def resolve_sender_label(
     except Exception as exc:
         print(f"[worker] dns resolve warning for {short_addr(addr)}: {exc}")
 
+    if not domain:
+        try:
+            dns_url = (
+                f"{TONAPI_DNS_BACKRESOLVE_URL}/{quote(addr, safe='')}/dns/backresolve"
+            )
+            async with session.get(
+                dns_url, headers=headers, timeout=aiohttp.ClientTimeout(total=8)
+            ) as resp:
+                if resp.status == 200:
+                    dns_data = await resp.json()
+                    domains = [
+                        (item.get("name") or "").strip().lstrip("@")
+                        for item in (dns_data.get("domains") or [])
+                        if (item.get("name") or "").strip()
+                    ]
+                    ton_domains = [d for d in domains if d.endswith(".ton")]
+                    domain = (ton_domains or domains or [None])[0]
+        except Exception as exc:
+            print(f"[worker] dns backresolve warning for {short_addr(addr)}: {exc}")
+
     USERNAME_CACHE[addr] = domain
     conn.execute(
         "INSERT OR REPLACE INTO address_labels (address, label, updated_at) "
@@ -183,7 +225,7 @@ async def resolve_sender_label(
     )
     conn.commit()
 
-    return (f"@{domain}", domain) if domain else (short_addr(addr), None)
+    return (domain, domain) if domain else (short_addr(addr), None)
 
 
 def pick_template(
@@ -488,11 +530,12 @@ async def run_worker() -> None:
                     )
                     clipped = comment[:1500]
                     tx_url = to_tonviewer_tx_url(tx_hash)
+                    display_sender = to_non_bounceable(sender)
                     sender_html = (
-                        f"@{html.escape(resolved_domain)} "
-                        f"(<code>{html.escape(short_addr(sender))}</code>)"
+                        f"<code>{html.escape(resolved_domain)}</code> "
+                        f"(<code>{html.escape(short_addr(display_sender))}</code>)"
                         if resolved_domain
-                        else f"<code>{html.escape(short_addr(sender))}</code>"
+                        else f"<code>{html.escape(short_addr(display_sender))}</code>"
                     )
                     caption = (
                         f"✉️ <b>Письмо в блокчейне</b> · <b>{amount_ton:.2f} TON</b>\n"
