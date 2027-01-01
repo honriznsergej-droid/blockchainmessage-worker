@@ -60,7 +60,9 @@ TONAPI_DNS_BACKRESOLVE_URL = "https://tonapi.io/v2/accounts"
 
 SEEN_TXS: set[str] = set()
 USERNAME_CACHE: dict[str, str | None] = {}
-WAKE_EVENT = threading.Event()
+
+LOOP: asyncio.AbstractEventLoop | None = None
+ASYNC_WAKE_EVENT: asyncio.Event | None = None
 
 
 class HealthHandler(BaseHTTPRequestHandler):
@@ -75,7 +77,8 @@ class HealthHandler(BaseHTTPRequestHandler):
         if content_length > 0:
             self.rfile.read(content_length)
 
-        WAKE_EVENT.set()
+        if LOOP is not None and ASYNC_WAKE_EVENT is not None:
+            LOOP.call_soon_threadsafe(ASYNC_WAKE_EVENT.set)
 
         self.send_response(200)
         self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -112,6 +115,15 @@ def init_db(path: str = DB_PATH) -> sqlite3.Connection:
     return conn
 
 
+def mark_processed(conn: sqlite3.Connection, tx_hash: str) -> None:
+    conn.execute(
+        "INSERT OR IGNORE INTO processed_txs (tx_hash) VALUES (?)",
+        (tx_hash,),
+    )
+    conn.commit()
+    SEEN_TXS.add(tx_hash)
+
+
 def extract_comment(tx: dict) -> str:
     in_msg = tx.get("in_msg") or {}
     msg_data = in_msg.get("msg_data") or {}
@@ -130,7 +142,6 @@ def to_non_bounceable(addr: str) -> str:
         if len(decoded) != 36:
             return raw
         payload = bytearray(decoded[:34])
-        # 0x51 = non-bounceable (UQ), 0x11 = bounceable (EQ)
         payload[0] = (payload[0] & 0x7F) | 0x40 if (payload[0] & 0x1F) == 0x11 else 0x51
         crc = zlib.crc32(bytes(payload)) & 0xFFFF
         full = bytes(payload) + crc.to_bytes(2, "big")
@@ -195,7 +206,7 @@ async def resolve_sender_label(
                 if raw_name:
                     domain = raw_name.lstrip("@")
     except Exception as exc:
-        print(f"[worker] dns resolve warning for {short_addr(addr)}: {exc}")
+        print(f"[worker] dns resolve warning for {short_addr(addr)}: {exc}", flush=True)
 
     if not domain:
         try:
@@ -215,7 +226,7 @@ async def resolve_sender_label(
                     ton_domains = [d for d in domains if d.endswith(".ton")]
                     domain = (ton_domains or domains or [None])[0]
         except Exception as exc:
-            print(f"[worker] dns backresolve warning for {short_addr(addr)}: {exc}")
+            print(f"[worker] dns backresolve warning for {short_addr(addr)}: {exc}", flush=True)
 
     USERNAME_CACHE[addr] = domain
     conn.execute(
@@ -398,7 +409,11 @@ async def collect_channel_tail_hashes(session: aiohttp.ClientSession) -> set[str
     found: set[str] = set()
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/getUpdates"
     try:
-        async with session.get(url, params={"limit": 100, "timeout": 0}) as resp:
+        async with session.get(
+            url,
+            params={"limit": 100, "timeout": 0},
+            timeout=aiohttp.ClientTimeout(total=12),
+        ) as resp:
             if resp.status != 200:
                 return found
             data = await resp.json()
@@ -421,20 +436,71 @@ async def collect_channel_tail_hashes(session: aiohttp.ClientSession) -> set[str
                     if len(cleaned) >= 32 and all(c.isalnum() or c in "+/_-" for c in cleaned):
                         found.add(cleaned)
     except Exception as exc:
-        print(f"[worker] tail check warning: {exc}")
+        print(f"[worker] tail check warning: {exc}", flush=True)
     return found
+
+
+async def fetch_transactions_with_fallback(session: aiohttp.ClientSession) -> list[dict]:
+    attempts = [
+        ("false", 1.5),
+        ("false", 3.5),
+        ("true", 2.0),
+    ]
+    last_exc: Exception | None = None
+
+    for archival, delay in attempts:
+        params = {
+            "address": TARGET_WALLET,
+            "limit": 30,
+            "archival": archival,
+        }
+        try:
+            async with session.get(
+                TONCENTER_URL,
+                params=params,
+                timeout=aiohttp.ClientTimeout(total=20),
+            ) as resp:
+                if resp.status in (429, 500, 502, 503, 504):
+                    body = await resp.text()
+                    raise aiohttp.ClientResponseError(
+                        resp.request_info,
+                        resp.history,
+                        status=resp.status,
+                        message=body[:200],
+                    )
+                resp.raise_for_status()
+                data = await resp.json()
+            if not data.get("ok"):
+                raise RuntimeError(f"Toncenter response not ok: {data}")
+            if archival == "true":
+                print("[worker] toncenter recovered via archival=true", flush=True)
+            return data.get("result") or []
+        except Exception as exc:
+            last_exc = exc
+            print(
+                f"[worker] toncenter attempt archival={archival} failed: {exc}",
+                flush=True,
+            )
+            await asyncio.sleep(delay)
+
+    assert last_exc is not None
+    raise last_exc
 
 
 async def send_text_post(session: aiohttp.ClientSession, text: str) -> None:
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
     payload = {
         "chat_id": CHANNEL_ID,
-        "text": text,
+        "text": text[:4000],
         "parse_mode": "HTML",
         "disable_web_page_preview": True,
     }
-    async with session.post(url, json=payload) as resp:
-        resp.raise_for_status()
+    async with session.post(
+        url, json=payload, timeout=aiohttp.ClientTimeout(total=20)
+    ) as resp:
+        if resp.status >= 400:
+            detail = await resp.text()
+            raise RuntimeError(f"sendMessage {resp.status}: {detail[:300]}")
 
 
 async def send_photo_post(
@@ -443,49 +509,48 @@ async def send_photo_post(
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendPhoto"
     form = aiohttp.FormData()
     form.add_field("chat_id", CHANNEL_ID)
-    form.add_field("caption", caption)
+    form.add_field("caption", caption[:1020])
     form.add_field("parse_mode", "HTML")
     form.add_field(
         "photo", image_bytes, filename="letter.png", content_type="image/png"
     )
-    async with session.post(url, data=form) as resp:
-        resp.raise_for_status()
+    async with session.post(
+        url, data=form, timeout=aiohttp.ClientTimeout(total=25)
+    ) as resp:
+        if resp.status >= 400:
+            detail = await resp.text()
+            raise RuntimeError(f"sendPhoto {resp.status}: {detail[:300]}")
 
 
 async def run_worker() -> None:
+    global LOOP, ASYNC_WAKE_EVENT
+    LOOP = asyncio.get_running_loop()
+    ASYNC_WAKE_EVENT = asyncio.Event()
+
     start_health_server()
     conn = init_db()
     headers = {"X-API-Key": TONCENTER_API_KEY} if TONCENTER_API_KEY else {}
     first_cycle = True
 
+    print(
+        f"[worker] started wallet={short_addr(TARGET_WALLET)} channel={CHANNEL_ID} "
+        f"min_ton={MIN_TON} max_age_h={MAX_AGE_HOURS} poll={POLL_INTERVAL}s "
+        f"toncenter_key={'yes' if TONCENTER_API_KEY else 'no'} "
+        f"tonapi_key={'yes' if TONAPI_KEY else 'no'}",
+        flush=True,
+    )
+
     async with aiohttp.ClientSession(headers=headers) as session:
         while True:
-            WAKE_EVENT.clear()
+            ASYNC_WAKE_EVENT.clear()
             try:
                 tail_hashes = await collect_channel_tail_hashes(session)
                 for h in tail_hashes:
-                    SEEN_TXS.add(h)
-                    conn.execute(
-                        "INSERT OR IGNORE INTO processed_txs (tx_hash) VALUES (?)",
-                        (h,),
-                    )
-                if tail_hashes:
-                    conn.commit()
+                    mark_processed(conn, h)
 
-                params = {
-                    "address": TARGET_WALLET,
-                    "limit": 30,
-                    "archival": "false",
-                }
-                async with session.get(TONCENTER_URL, params=params) as resp:
-                    resp.raise_for_status()
-                    data = await resp.json()
-
-                if not data.get("ok"):
-                    raise RuntimeError(f"Toncenter response not ok: {data}")
-
-                txs = data.get("result") or []
+                txs = await fetch_transactions_with_fallback(session)
                 now_ts = int(dt.datetime.now(dt.timezone.utc).timestamp())
+                posted_count = 0
 
                 for tx in reversed(txs):
                     tx_id = tx.get("transaction_id") or {}
@@ -505,24 +570,29 @@ async def run_worker() -> None:
                             (tx_hash,),
                         ).fetchone()
                     )
-
-                    conn.execute(
-                        "INSERT OR IGNORE INTO processed_txs (tx_hash) VALUES (?)",
-                        (tx_hash,),
-                    )
-                    conn.commit()
-                    SEEN_TXS.add(tx_hash)
-
                     if already_seen:
                         continue
 
                     if SYNC_ONLY or (first_cycle and QUIET_FIRST_BOOT):
+                        mark_processed(conn, tx_hash)
                         continue
 
-                    if MAX_AGE_HOURS > 0 and utime and (now_ts - utime) > MAX_AGE_HOURS * 3600:
+                    if (
+                        MAX_AGE_HOURS > 0
+                        and utime
+                        and (now_ts - utime) > MAX_AGE_HOURS * 3600
+                    ):
+                        print(
+                            f"[worker] skip old tx={short_addr(tx_hash)} age_h={(now_ts - utime)/3600:.2f}",
+                            flush=True,
+                        )
                         continue
 
                     if amount_ton < MIN_TON or not comment:
+                        print(
+                            f"[worker] skip filtered tx={short_addr(tx_hash)} amount={amount_ton:.4f} has_comment={bool(comment)}",
+                            flush=True,
+                        )
                         continue
 
                     sender_label, resolved_domain = await resolve_sender_label(
@@ -553,18 +623,32 @@ async def run_worker() -> None:
                             session,
                             f"{caption}\n\n{html.escape(clipped)}",
                         )
+
+                    mark_processed(conn, tx_hash)
+                    posted_count += 1
+                    print(
+                        f"[worker] posted tx={short_addr(tx_hash)} amount={amount_ton:.2f} TON",
+                        flush=True,
+                    )
                     await asyncio.sleep(0.4)
 
+                print(
+                    f"[worker] cycle ok txs={len(txs)} posted={posted_count}",
+                    flush=True,
+                )
                 first_cycle = False
 
             except Exception as exc:
-                print(f"[worker] error: {exc}")
+                print(f"[worker] error: {exc}", flush=True)
 
             if SYNC_ONLY or RUN_ONCE:
-                print("[worker] run complete, exiting.")
+                print("[worker] run complete, exiting.", flush=True)
                 break
 
-            await asyncio.to_thread(WAKE_EVENT.wait, POLL_INTERVAL)
+            try:
+                await asyncio.wait_for(ASYNC_WAKE_EVENT.wait(), timeout=POLL_INTERVAL)
+            except asyncio.TimeoutError:
+                pass
 
 
 if __name__ == "__main__":
